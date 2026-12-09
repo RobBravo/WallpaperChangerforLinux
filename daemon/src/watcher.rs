@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
+use notify::event::{AccessKind, AccessMode, EventKind};
 use notify::{RecursiveMode, Watcher};
 
 pub enum DaemonEvent {
@@ -17,18 +18,20 @@ pub fn spawn_watcher(
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(event) = res else { return };
-        // `Access` events (open/close/execute) are non-mutating. Reacting to them would
+        // The write to change_now_request is complete exactly once, when the writer
+        // closes the file. The events before that (create, truncate, modify) would make
+        // one click count more than once, or be read while the file is still empty.
+        let write_finished = event.kind == EventKind::Access(AccessKind::Close(AccessMode::Write));
+        // Other `Access` events (open/close/execute) are non-mutating. Reacting to them would
         // self-trigger: the daemon's own `Config::load()` call in response to a real change
         // opens config.toml, which without this guard produces another matching event forever.
-        if event.kind.is_access() {
-            return;
-        }
+        let mutated = !event.kind.is_access();
         for path in event.paths {
             match path.file_name() {
-                Some(name) if name == config_file_name => {
+                Some(name) if name == config_file_name && mutated => {
                     let _ = tx.send(DaemonEvent::ConfigChanged);
                 }
-                Some(name) if name == change_now_file_name => {
+                Some(name) if name == change_now_file_name && write_finished => {
                     let _ = tx.send(DaemonEvent::ChangeNowRequested);
                 }
                 _ => {}
@@ -118,6 +121,23 @@ mod tests {
                 panic!("reading config.toml sent an unexpected ChangeNowRequested event")
             }
             Err(e) => panic!("channel error: {e}"),
+        }
+    }
+
+    /// Regression test: one click on "Cambiar ahora" is one `fs::write`, which inotify
+    /// reports as several events. Forwarding more than one of them could skip a
+    /// wallpaper, and forwarding an early one could read the file while still empty.
+    #[test]
+    fn one_write_to_change_now_request_sends_exactly_one_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = channel();
+        let _watcher = spawn_watcher(dir.path().to_path_buf(), tx).unwrap();
+
+        // The first write creates the file, the second one truncates it.
+        for _ in 0..2 {
+            std::fs::write(dir.path().join("change_now_request"), b"uuid-a").unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(rx.try_iter().count(), 1);
         }
     }
 }

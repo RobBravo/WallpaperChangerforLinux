@@ -59,11 +59,10 @@ fn build_wallpaper_script(rank: usize, path: &Path) -> String {
     return ga.left - gb.left;
 }});
 var d = sorted[{rank}];
-if (d) {{
-    d.wallpaperPlugin = "org.kde.image";
-    d.currentConfigGroup = Array("Wallpaper", "org.kde.image", "General");
-    d.writeConfig("Image", "file://{}");
-}}"#,
+if (!d) throw new Error("Plasma has no desktop at position {rank} yet");
+d.wallpaperPlugin = "org.kde.image";
+d.currentConfigGroup = Array("Wallpaper", "org.kde.image", "General");
+d.writeConfig("Image", "file://{}");"#,
         escape_js_string(&path.display().to_string())
     )
 }
@@ -165,5 +164,13 @@ mod tests {
         let all = vec![monitor("a", 0, 0)];
         let stranger = monitor("b", 100, 100);
         assert_eq!(position_rank(&all, &stranger), None);
+    }
+
+    /// Plasma reports a script's uncaught exception as a D-Bus error. Without one, a
+    /// missing desktop (e.g. Plasma still starting) would pass for a wallpaper applied.
+    #[test]
+    fn script_fails_when_the_target_desktop_does_not_exist() {
+        let script = build_wallpaper_script(1, &PathBuf::from("/home/user/a.png"));
+        assert!(script.contains("if (!d) throw new Error("), "script was: {script}");
     }
 }

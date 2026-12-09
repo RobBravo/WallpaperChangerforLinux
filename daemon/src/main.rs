@@ -11,6 +11,7 @@ use wallpaper_core::config::{change_now_request_path, config_dir, Config};
 use wallpaper_core::desktop::{detect_desktop_environment, DesktopEnvironment};
 use wallpaper_core::gnome_backend::GnomeBackend;
 use wallpaper_core::kde_backend::KdePlasmaBackend;
+use wallpaper_core::monitor_poller::MonitorPoller;
 use wallpaper_core::monitors::{list_connected_monitors, list_gnome_monitors, list_xfce_monitors, Monitor};
 use wallpaper_core::state::{MonitorState, State};
 use wallpaper_core::xfce_backend::XfceBackend;
@@ -24,10 +25,15 @@ use watcher::DaemonEvent;
 /// compute an exact "soonest deadline across N monitors" sleep duration.
 const TICK: Duration = Duration::from_secs(5);
 
-/// How often the daemon re-checks which monitors are connected. Decoupled from any
+/// How often the daemon re-checks which monitors are connected (cheaply, under KDE -
+/// see `MonitorPoller`). Decoupled from any
 /// individual monitor's own rotation interval - this project deliberately polls
 /// (rather than subscribing to a KScreen D-Bus signal) per this plan's design.
 const MONITOR_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How soon to try again after a wallpaper couldn't be applied (typically because the
+/// desktop is still starting), instead of waiting out that monitor's whole interval.
+const RETRY_DELAY: Duration = Duration::from_secs(15);
 
 /// Picks the backend and monitor-listing function for the given desktop environment.
 /// Pulled out of `main()` as its own function so the desktop-environment decision
@@ -69,15 +75,52 @@ fn record_next_change(state_path: &std::path::Path, uuid: &str, next_change_at_u
     }
 }
 
+/// Applies a monitor's next wallpaper, and returns how long to wait until its next
+/// change: its own interval, or `RETRY_DELAY` if this one couldn't be applied. A paused
+/// monitor (changed by hand with "Cambiar ahora") has no rotation to retry.
 fn apply_and_record<B: wallpaper_core::backend::WallpaperBackend>(
     engine: &mut Engine<B>,
     uuid: &str,
     state_path: &std::path::Path,
-) {
+) -> Duration {
     match engine.apply_next(uuid) {
         Ok(Some(path)) => record_current_wallpaper(state_path, uuid, path),
         Ok(None) => eprintln!("no wallpapers found for monitor {uuid}"),
-        Err(e) => eprintln!("failed to apply wallpaper for monitor {uuid}: {e}"),
+        Err(e) => {
+            eprintln!("failed to apply wallpaper for monitor {uuid}: {e}");
+            if !engine.is_paused(uuid) {
+                return RETRY_DELAY;
+            }
+        }
+    }
+    engine.interval(uuid)
+}
+
+/// Applies a fresh monitor listing to the engine and to the per-monitor deadlines: a
+/// newly-connected monitor is due right away, a disconnected one stops rotating. A
+/// failed listing leaves everything as it was.
+fn reconcile_monitors<B: wallpaper_core::backend::WallpaperBackend>(
+    engine: &mut Engine<B>,
+    deadlines: &mut HashMap<String, SystemTime>,
+    listing: anyhow::Result<Vec<Monitor>>,
+) {
+    let monitors = match listing {
+        Ok(monitors) => monitors,
+        Err(e) => {
+            eprintln!("failed to list connected monitors: {e}");
+            return;
+        }
+    };
+    let now = SystemTime::now();
+    let connected: HashSet<String> = monitors.iter().map(|m| m.uuid.clone()).collect();
+    if let Some(updated_config) = engine.update_monitors(monitors) {
+        if let Err(e) = updated_config.save() {
+            eprintln!("failed to persist config.toml after a monitor change: {e}");
+        }
+    }
+    deadlines.retain(|uuid, _| connected.contains(uuid));
+    for uuid in connected {
+        deadlines.entry(uuid).or_insert(now);
     }
 }
 
@@ -87,7 +130,7 @@ fn run<B: wallpaper_core::backend::WallpaperBackend>(
     rx: Receiver<DaemonEvent>,
     state_path: std::path::PathBuf,
     change_now_request_path: std::path::PathBuf,
-    list_monitors: fn() -> anyhow::Result<Vec<Monitor>>,
+    mut monitor_poller: MonitorPoller,
 ) -> anyhow::Result<()> {
     let now = SystemTime::now();
     // Seed every monitor `engine` was already constructed with as immediately due, so
@@ -156,13 +199,10 @@ fn run<B: wallpaper_core::backend::WallpaperBackend>(
                     match std::fs::read_to_string(&change_now_request_path) {
                         Ok(uuid) => {
                             let uuid = uuid.trim();
-                            apply_and_record(&mut engine, uuid, &state_path);
-                            deadlines.insert(uuid.to_string(), SystemTime::now() + engine.interval(uuid));
-                            record_next_change(
-                                &state_path,
-                                uuid,
-                                unix_now() + engine.interval(uuid).as_secs() as i64,
-                            );
+                            reconcile_monitors(&mut engine, &mut deadlines, monitor_poller.list_now());
+                            let delay = apply_and_record(&mut engine, uuid, &state_path);
+                            deadlines.insert(uuid.to_string(), SystemTime::now() + delay);
+                            record_next_change(&state_path, uuid, unix_now() + delay.as_secs() as i64);
                         }
                         Err(e) => eprintln!("failed to read change_now_request: {e}"),
                     }
@@ -174,21 +214,14 @@ fn run<B: wallpaper_core::backend::WallpaperBackend>(
 
         let now = SystemTime::now();
 
-        if now >= next_monitor_poll {
-            match list_monitors() {
-                Ok(monitors) => {
-                    if let Some(updated_config) = engine.update_monitors(monitors.clone()) {
-                        if let Err(e) = updated_config.save() {
-                            eprintln!("failed to persist config.toml after a monitor change: {e}");
-                        }
-                    }
-                    let connected: HashSet<String> = monitors.iter().map(|m| m.uuid.clone()).collect();
-                    deadlines.retain(|uuid, _| connected.contains(uuid));
-                    for monitor in &monitors {
-                        deadlines.entry(monitor.uuid.clone()).or_insert(now);
-                    }
-                }
-                Err(e) => eprintln!("failed to list connected monitors: {e}"),
+        // KDE's backend finds a monitor by its position, and rearranging monitors is
+        // invisible to the cheap poll below - so ask again right before rotating.
+        let rotation_due = deadlines.iter().any(|(uuid, &deadline)| now >= deadline && !engine.is_paused(uuid));
+        if rotation_due {
+            reconcile_monitors(&mut engine, &mut deadlines, monitor_poller.list_now());
+        } else if now >= next_monitor_poll {
+            if let Some(listing) = monitor_poller.poll() {
+                reconcile_monitors(&mut engine, &mut deadlines, listing);
             }
             next_monitor_poll = now + MONITOR_POLL_INTERVAL;
         }
@@ -199,12 +232,13 @@ fn run<B: wallpaper_core::backend::WallpaperBackend>(
             .map(|(uuid, _)| uuid.clone())
             .collect();
         for uuid in due {
-            if !engine.is_paused(&uuid) {
-                apply_and_record(&mut engine, &uuid, &state_path);
-            }
-            let interval = engine.interval(&uuid);
-            deadlines.insert(uuid.clone(), now + interval);
-            record_next_change(&state_path, &uuid, unix_now() + interval.as_secs() as i64);
+            let delay = if engine.is_paused(&uuid) {
+                engine.interval(&uuid)
+            } else {
+                apply_and_record(&mut engine, &uuid, &state_path)
+            };
+            deadlines.insert(uuid.clone(), now + delay);
+            record_next_change(&state_path, &uuid, unix_now() + delay.as_secs() as i64);
         }
     }
 
@@ -241,7 +275,7 @@ fn main() -> anyhow::Result<()> {
         rx,
         wallpaper_core::state::state_path(),
         change_now_request_path(),
-        list_monitors,
+        MonitorPoller::new(Some(desktop_environment), list_monitors),
     )
 }
 
@@ -254,6 +288,12 @@ mod tests {
     use std::thread;
     use wallpaper_core::config::{IntervalUnit, MonitorConfig};
     use wallpaper_core::monitors::Monitor;
+
+    /// Keeps `run` on its initial monitor list instead of querying the real desktop the
+    /// tests happen to run in, which would drop the tests' made-up monitors.
+    fn unavailable_monitors() -> MonitorPoller {
+        MonitorPoller::with_fingerprint(|| anyhow::bail!("no desktop in tests"), || None)
+    }
 
     struct RecordingBackend {
         calls: Arc<Mutex<Vec<(String, PathBuf)>>>,
@@ -308,7 +348,7 @@ mod tests {
 
         let change_now_request_path = config_dir.join("change_now_request");
         let handle = thread::spawn(move || {
-            let _ = run(engine, vec![monitor], rx, state_path, change_now_request_path, list_connected_monitors);
+            let _ = run(engine, vec![monitor], rx, state_path, change_now_request_path, unavailable_monitors());
         });
 
         std::fs::write(config_dir.join("change_now_request"), b"uuid-a").unwrap();
@@ -319,12 +359,9 @@ mod tests {
         // so far and let the test process exit (the thread is daemonized by the test
         // harness).
         //
-        // A single `fs::write` can surface as two separate non-access inotify events
-        // (e.g. `Create` then `Modify`) spaced far enough apart that the burst-drain
-        // loop doesn't catch both, so `change_now` can legitimately fire twice for one
-        // write - re-applying the same correct image is harmless, so assert on
-        // correctness (every recorded call targets uuid-a with the right path), not
-        // an exact call count.
+        // The startup rotation and the request can both apply a wallpaper here, so assert
+        // that every call is correct rather than an exact count. That one write sends one
+        // event is covered by `watcher`'s own tests.
         let recorded = calls.lock().unwrap();
         let expected = ("uuid-a".to_string(), dir.path().join("a.png"));
         assert!(!recorded.is_empty(), "change_now_request did not trigger a wallpaper change");
@@ -365,7 +402,7 @@ mod tests {
 
         let change_now_request_path = config_dir.join("change_now_request");
         let handle = thread::spawn(move || {
-            let _ = run(engine, vec![monitor], rx, state_path, change_now_request_path, list_connected_monitors);
+            let _ = run(engine, vec![monitor], rx, state_path, change_now_request_path, unavailable_monitors());
         });
 
         // Let the startup seed-and-apply happen AND let the loop cycle past its own
@@ -433,7 +470,7 @@ mod tests {
 
         let change_now_request_path = config_dir.join("change_now_request");
         let handle = thread::spawn(move || {
-            let _ = run(engine, vec![monitor], rx, state_path, change_now_request_path, list_connected_monitors);
+            let _ = run(engine, vec![monitor], rx, state_path, change_now_request_path, unavailable_monitors());
         });
 
         // Let the startup seed-and-apply happen and the loop cycle past its own
@@ -447,12 +484,7 @@ mod tests {
         let same_toml = "[[monitors]]\nuuid = \"uuid-a\"\nfolder = \"REPLACED\"\ninterval_value = 1\ninterval_unit = \"minutes\"\npaused = false\n"
             .replace("REPLACED", &dir.path().display().to_string());
         // Rewrite the *identical* config.toml a few times over ~9s, mimicking the
-        // hot-plug poll's own unconditional, no-op re-save on its 30-second cadence -
-        // kept well under 30s in total so this test's own run doesn't cross that real
-        // poll boundary itself and call the live, unmocked `list_connected_monitors()`
-        // (which corrupted an earlier test the same way before that poll was deferred
-        // at startup - see the multi-monitor plan's Task 6 history - a risk that
-        // reappears any time a test in this file runs past 30s).
+        // hot-plug poll's own unconditional, no-op re-save on its 30-second cadence.
         for _ in 0..3 {
             std::fs::write(config_dir.join("config.toml"), &same_toml).unwrap();
             thread::sleep(Duration::from_secs(3));
@@ -471,5 +503,124 @@ mod tests {
         );
 
         drop(handle);
+    }
+
+    /// Records the horizontal position each wallpaper was targeted at.
+    struct PositionBackend {
+        targets: Arc<Mutex<Vec<i32>>>,
+    }
+
+    impl wallpaper_core::backend::WallpaperBackend for PositionBackend {
+        fn set_wallpaper(&self, _all_monitors: &[Monitor], target: &Monitor, _path: &Path) -> anyhow::Result<()> {
+            self.targets.lock().unwrap().push(target.x);
+            Ok(())
+        }
+    }
+
+    fn monitor_at(x: i32) -> Monitor {
+        Monitor { uuid: "uuid-a".to_string(), connector: "DP-1".to_string(), is_primary: true, x, y: 0 }
+    }
+
+    /// Rearranging monitors moves them without any hardware change, so the cheap poll
+    /// can't see it - but KDE's backend targets a monitor by position. Both a scheduled
+    /// rotation and "Cambiar ahora" must therefore use fresh positions.
+    fn target_positions_after_a_rearrangement(paused: bool, request_change: bool) -> Vec<i32> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.png"), b"x").unwrap();
+        let config = Config {
+            monitors: vec![MonitorConfig {
+                uuid: "uuid-a".to_string(),
+                folder: dir.path().to_path_buf(),
+                interval_value: 1,
+                interval_unit: IntervalUnit::Hours,
+                paused,
+            }],
+        };
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let engine = Engine::new(PositionBackend { targets: targets.clone() }, config, vec![monitor_at(0)]);
+        let request_path = dir.path().join("change_now_request");
+        std::fs::write(&request_path, "uuid-a").unwrap();
+        let (tx, rx) = channel();
+        if request_change {
+            tx.send(DaemonEvent::ChangeNowRequested).unwrap();
+        }
+        let state_path = dir.path().join("state.toml");
+        let poller = MonitorPoller::with_fingerprint(|| Ok(vec![monitor_at(1920)]), || Some("same".to_string()));
+        thread::spawn(move || {
+            let _ = run(engine, vec![monitor_at(0)], rx, state_path, request_path, poller);
+        });
+        thread::sleep(TICK + Duration::from_secs(1));
+        drop(tx);
+        let result = targets.lock().unwrap().clone();
+        result
+    }
+
+    #[test]
+    fn a_scheduled_rotation_uses_the_monitors_current_position() {
+        assert_eq!(target_positions_after_a_rearrangement(false, false), vec![1920]);
+    }
+
+    #[test]
+    fn change_now_uses_the_monitors_current_position() {
+        assert_eq!(target_positions_after_a_rearrangement(true, true), vec![1920]);
+    }
+
+    struct FailingBackend;
+
+    impl wallpaper_core::backend::WallpaperBackend for FailingBackend {
+        fn set_wallpaper(&self, _all_monitors: &[Monitor], _target: &Monitor, _path: &Path) -> anyhow::Result<()> {
+            anyhow::bail!("the desktop is still starting")
+        }
+    }
+
+    /// Seconds until the next change, as recorded for the GUI, after one failed attempt.
+    fn seconds_until_next_change_after_a_failure(paused: bool, request_change: bool) -> i64 {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.png"), b"x").unwrap();
+        let config = Config {
+            monitors: vec![MonitorConfig {
+                uuid: "uuid-a".to_string(),
+                folder: dir.path().to_path_buf(),
+                interval_value: 1,
+                interval_unit: IntervalUnit::Hours,
+                paused,
+            }],
+        };
+        let engine = Engine::new(FailingBackend, config, vec![monitor_at(0)]);
+        let request_path = dir.path().join("change_now_request");
+        std::fs::write(&request_path, "uuid-a").unwrap();
+        let (tx, rx) = channel();
+        let state_path = dir.path().join("state.toml");
+        let run_state_path = state_path.clone();
+        thread::spawn(move || {
+            let _ = run(engine, vec![monitor_at(0)], rx, run_state_path, request_path, unavailable_monitors());
+        });
+        // Past the startup pass, so a request below is handled on its own.
+        thread::sleep(TICK + Duration::from_secs(1));
+        if request_change {
+            tx.send(DaemonEvent::ChangeNowRequested).unwrap();
+            thread::sleep(Duration::from_secs(1));
+        }
+        let state = State::load_from(&state_path).unwrap();
+        drop(tx);
+        state.monitor("uuid-a").unwrap().next_change_at_unix - unix_now()
+    }
+
+    #[test]
+    fn a_failed_rotation_is_retried_soon() {
+        let seconds = seconds_until_next_change_after_a_failure(false, false);
+        assert!(seconds <= RETRY_DELAY.as_secs() as i64, "next attempt is {seconds}s away");
+    }
+
+    #[test]
+    fn a_failed_change_now_does_not_hurry_a_paused_monitor() {
+        let seconds = seconds_until_next_change_after_a_failure(true, true);
+        assert!(seconds > 3_000, "next attempt is {seconds}s away");
+    }
+
+    #[test]
+    fn a_failed_change_now_is_retried_soon() {
+        let seconds = seconds_until_next_change_after_a_failure(false, true);
+        assert!(seconds <= RETRY_DELAY.as_secs() as i64, "next attempt is {seconds}s away");
     }
 }

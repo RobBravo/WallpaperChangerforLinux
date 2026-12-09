@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp"];
+const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "webp"];
 
 pub fn list_wallpapers(folder: &Path) -> Vec<PathBuf> {
     let mut images: Vec<PathBuf> = match std::fs::read_dir(folder) {
@@ -49,5 +49,13 @@ mod tests {
     fn returns_empty_vec_for_missing_folder() {
         let images = list_wallpapers(Path::new("/definitely/does/not/exist"));
         assert!(images.is_empty());
+    }
+
+    #[test]
+    fn lists_webp_images() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.webp"), b"x").unwrap();
+
+        assert_eq!(list_wallpapers(dir.path()), vec![dir.path().join("a.webp")]);
     }
 }

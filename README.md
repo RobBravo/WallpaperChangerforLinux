@@ -117,7 +117,7 @@ como sí la hay en KDE.
    cambió).
 2. Escanea la carpeta configurada de ese monitor (solo el nivel superior, sin
    subcarpetas) y arma una lista de imágenes soportadas: `.png`, `.jpg`,
-   `.jpeg`, `.bmp` (sin importar mayúsculas/minúsculas).
+   `.jpeg`, `.bmp`, `.webp` (sin importar mayúsculas/minúsculas).
 3. Baraja esa lista y va sacando una imagen por vez, sin repetir ninguna
    hasta haberlas mostrado todas — al agotarlas, vuelve a barajar.
 4. Cada vez que aplica una imagen, escribe el resultado en la entrada de ese
@@ -162,6 +162,8 @@ WallpaperChangerLinux/
 │       │                GNOME, siempre un único monitor sintético
 │       │                compartido; en XFCE, el identificador que ya
 │       │                reporta `xfconf-query -c xfce4-desktop -l`)
+│       ├── monitor_poller.rs  evita lanzar `kscreen-doctor` en cada sondeo: en KDE
+│       │                mira antes `/sys/class/drm` y solo consulta si algo cambió
 │       ├── desktop.rs   detecta KDE, GNOME o XFCE vía $XDG_CURRENT_DESKTOP
 │       ├── scanner.rs   escaneo de la carpeta de imágenes
 │       ├── queue.rs     cola de rotación "barajar y consumir sin repetir"
@@ -185,6 +187,8 @@ WallpaperChangerLinux/
 ├── gui/      wallpaper-changer-gui
 │   ├── src/
 │   │   ├── main.rs      ventana + selector de monitor + integración con la bandeja
+│   │   ├── preview.rs   miniaturas de la vista previa, guardadas en
+│   │   │                `~/.cache/wallpaper-changer/thumbnails/`
 │   │   └── singleton.rs detección de instancia única (socket Unix)
 │   └── ui/
 │       ├── app-window.slint   ventana de configuración (con el ComboBox de monitor)
@@ -372,7 +376,7 @@ conserva la última configuración válida en memoria y no se cae.
 systemctl --user disable --now wallpaper-changer-daemon
 rm ~/.config/systemd/user/wallpaper-changer-daemon.service
 rm ~/.local/bin/wallpaper-changer-daemon ~/.local/bin/wallpaper-changer-gui
-rm -rf ~/.config/wallpaper-changer
+rm -rf ~/.config/wallpaper-changer ~/.cache/wallpaper-changer
 systemctl --user daemon-reload
 ```
 

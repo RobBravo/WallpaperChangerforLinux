@@ -1,3 +1,7 @@
 [workspace]
 members = ["core", "daemon", "gui"]
 resolver = "2"
+
+[profile.release]
+lto = "thin"
+strip = true

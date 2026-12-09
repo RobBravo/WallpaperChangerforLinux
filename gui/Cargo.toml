@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1.0.104"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 rfd = "0.17.2"
 slint = "1.17.1"
 wallpaper-core = { path = "../core" }

@@ -1,15 +1,24 @@
 slint::include_modules!();
 
+mod preview;
 mod singleton;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use wallpaper_core::config::{change_now_request_path, gui_lock_path, gui_socket_path, Config, IntervalUnit};
+use wallpaper_core::config::{
+    change_now_request_path, gui_lock_path, gui_socket_path, thumbnail_cache_dir, Config, IntervalUnit,
+};
 use wallpaper_core::desktop::{detect_desktop_environment, DesktopEnvironment};
+use wallpaper_core::monitor_poller::MonitorPoller;
 use wallpaper_core::monitors::{list_connected_monitors, list_gnome_monitors, list_xfce_monitors, Monitor};
 use wallpaper_core::state::State;
+
+/// The `(monitor uuid, wallpaper path)` whose preview is on screen or being loaded.
+/// Shared with the loading threads so a slow one can tell it has been superseded.
+type ShownWallpaper = Arc<Mutex<Option<(String, PathBuf)>>>;
 
 fn unit_to_index(unit: IntervalUnit) -> i32 {
     match unit {
@@ -61,11 +70,48 @@ fn populate_form(ui: &AppWindow, uuid: &str, config: &Config, primary_uuid: Opti
     ui.set_paused(monitor_config.paused);
 }
 
+fn countdown_text(paused: bool, next_change_at_unix: i64, now_unix: i64) -> String {
+    if paused {
+        return "En pausa".to_string();
+    }
+    let remaining = (next_change_at_unix - now_unix).max(0);
+    let hours = remaining / 3600;
+    let minutes = (remaining % 3600) / 60;
+    let seconds = remaining % 60;
+    format!("Próximo cambio en {hours:02}:{minutes:02}:{seconds:02}")
+}
+
+/// Loads a wallpaper's preview on its own thread and shows it once ready, unless
+/// another monitor or wallpaper was requested in the meantime. One that can't be loaded
+/// leaves the preview empty rather than showing some other wallpaper.
+fn load_preview(ui: &AppWindow, request: (String, PathBuf), shown_wallpaper: &ShownWallpaper) {
+    let ui_handle = ui.as_weak();
+    let shown_wallpaper = shown_wallpaper.clone();
+    std::thread::spawn(move || {
+        let pixels = match preview::load(&request.1, &thumbnail_cache_dir()) {
+            Ok(image) => Some(slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+            )),
+            Err(e) => {
+                eprintln!("gui: failed to load a preview of {}: {e}", request.1.display());
+                None
+            }
+        };
+        let _ = ui_handle.upgrade_in_event_loop(move |ui| {
+            if shown_wallpaper.lock().unwrap().as_ref() == Some(&request) {
+                ui.set_preview_image(pixels.map(slint::Image::from_rgb8).unwrap_or_default());
+            }
+        });
+    });
+}
+
 /// Refreshes the currently-selected monitor's preview image and countdown from
 /// state.toml. `shown_wallpaper` remembers `(uuid, path)` so switching monitors, or
 /// that monitor's wallpaper actually changing, both correctly trigger a fresh image
 /// decode - but repeated ticks with nothing new don't.
-fn refresh_state(ui: &AppWindow, uuid: &str, shown_wallpaper: &RefCell<Option<(String, PathBuf)>>) {
+fn refresh_state(ui: &AppWindow, uuid: &str, shown_wallpaper: &ShownWallpaper) {
     // The daemon's tray menu, or another monitor's tab, can pause/resume this
     // monitor behind our back, so re-read the flag rather than trusting stale state.
     if let Ok(config) = Config::load() {
@@ -79,26 +125,18 @@ fn refresh_state(ui: &AppWindow, uuid: &str, shown_wallpaper: &RefCell<Option<(S
     let Ok(state) = State::load() else { return };
     let Some(monitor_state) = state.monitor(uuid) else { return };
 
-    let already_shown = shown_wallpaper
-        .borrow()
-        .as_ref()
-        .is_some_and(|(shown_uuid, shown_path)| shown_uuid == uuid && shown_path == &monitor_state.current_wallpaper);
-    if !already_shown {
-        if let Ok(image) = slint::Image::load_from_path(&monitor_state.current_wallpaper) {
-            ui.set_preview_image(image);
-            *shown_wallpaper.borrow_mut() = Some((uuid.to_string(), monitor_state.current_wallpaper.clone()));
-        }
+    let request = (uuid.to_string(), monitor_state.current_wallpaper.clone());
+    let already_requested = shown_wallpaper.lock().unwrap().as_ref() == Some(&request);
+    if !already_requested {
+        *shown_wallpaper.lock().unwrap() = Some(request.clone());
+        load_preview(ui, request, shown_wallpaper);
     }
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let remaining = (monitor_state.next_change_at_unix - now).max(0);
-    let hours = remaining / 3600;
-    let minutes = (remaining % 3600) / 60;
-    let seconds = remaining % 60;
-    ui.set_countdown_text(format!("Próximo cambio en {hours:02}:{minutes:02}:{seconds:02}").into());
+    ui.set_countdown_text(countdown_text(ui.get_paused(), monitor_state.next_change_at_unix, now).into());
 }
 
 /// Re-enumerates connected monitors and updates the dropdown if the set changed.
@@ -112,25 +150,25 @@ fn refresh_state(ui: &AppWindow, uuid: &str, shown_wallpaper: &RefCell<Option<(S
 /// still connected (its index may have moved after a resort); falls back to the
 /// first available monitor if it was unplugged, or to no selection if none remain.
 ///
-/// `list_monitors`/`is_gnome` come from `monitor_source` - under GNOME this always
-/// returns the same one-entry list, so after the first successful call this becomes
+/// `is_gnome` comes from `monitor_source` - under GNOME the listing is always the same
+/// one entry, so after the first successful call this becomes
 /// a permanent no-op (the `if *uuids.borrow() == new_uuids` check below), which is
 /// correct: there is nothing to re-detect under GNOME's single shared desktop model.
 fn refresh_monitor_list(
     ui: &AppWindow,
-    list_monitors: fn() -> anyhow::Result<Vec<Monitor>>,
+    monitor_poller: &mut MonitorPoller,
     is_gnome: bool,
     uuids: &RefCell<Vec<String>>,
     primary_uuid: &RefCell<Option<String>>,
     current_uuid: &RefCell<Option<String>>,
-    shown_wallpaper: &RefCell<Option<(String, PathBuf)>>,
+    shown_wallpaper: &ShownWallpaper,
 ) {
     // A transient failure (e.g. `kscreen-doctor` briefly unavailable during a display
     // reconfiguration) must not be treated as "every monitor just disconnected" - that
     // would wipe an already-populated dropdown and, on the next successful poll,
     // overwrite any unsaved form edits when the selection snaps back. Leaving the
     // existing list untouched is a no-op the first time this runs (it starts empty).
-    let Ok(mut monitors) = list_monitors() else { return };
+    let Some(Ok(mut monitors)) = monitor_poller.poll() else { return };
     monitors.sort_by(|a, b| a.connector.cmp(&b.connector));
     let new_uuids: Vec<String> = monitors.iter().map(|m| m.uuid.clone()).collect();
 
@@ -155,7 +193,7 @@ fn refresh_monitor_list(
     ui.set_selected_monitor_index(new_index as i32);
 
     if new_current != *current_uuid.borrow() {
-        *shown_wallpaper.borrow_mut() = None; // force a fresh decode for the newly-selected monitor
+        *shown_wallpaper.lock().unwrap() = None; // force a fresh decode for the newly-selected monitor
     }
     *current_uuid.borrow_mut() = new_current.clone();
 
@@ -206,14 +244,16 @@ fn main() -> anyhow::Result<()> {
     let ui = AppWindow::new()?;
     let tray = GuiTray::new()?;
 
-    let (list_monitors, is_gnome) = monitor_source(detect_desktop_environment());
+    let desktop_environment = detect_desktop_environment();
+    let (list_monitors, is_gnome) = monitor_source(desktop_environment);
+    let mut monitor_poller = MonitorPoller::new(desktop_environment, list_monitors);
 
     let uuids: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let primary_uuid: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let current_uuid: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-    let shown_wallpaper: Rc<RefCell<Option<(String, PathBuf)>>> = Rc::new(RefCell::new(None));
+    let shown_wallpaper = ShownWallpaper::default();
 
-    refresh_monitor_list(&ui, list_monitors, is_gnome, &uuids, &primary_uuid, &current_uuid, &shown_wallpaper);
+    refresh_monitor_list(&ui, &mut monitor_poller, is_gnome, &uuids, &primary_uuid, &current_uuid, &shown_wallpaper);
 
     ui.on_monitor_selected({
         let ui_handle = ui.as_weak();
@@ -226,7 +266,7 @@ fn main() -> anyhow::Result<()> {
             let index = ui.get_selected_monitor_index();
             let Some(uuid) = uuids.borrow().get(index as usize).cloned() else { return };
             *current_uuid.borrow_mut() = Some(uuid.clone());
-            *shown_wallpaper.borrow_mut() = None; // force a fresh decode for the newly-selected monitor
+            *shown_wallpaper.lock().unwrap() = None; // force a fresh decode for the newly-selected monitor
             if let Ok(config) = Config::load() {
                 populate_form(&ui, &uuid, &config, primary_uuid.borrow().as_deref());
             }
@@ -248,6 +288,7 @@ fn main() -> anyhow::Result<()> {
     ui.on_toggle_pause({
         let ui_handle = ui.as_weak();
         let current_uuid = current_uuid.clone();
+        let shown_wallpaper = shown_wallpaper.clone();
         move || {
             let Some(uuid) = current_uuid.borrow().clone() else { return };
             let Ok(mut config) = Config::load() else { return };
@@ -257,6 +298,7 @@ fn main() -> anyhow::Result<()> {
             if config.save().is_ok() {
                 if let Some(ui) = ui_handle.upgrade() {
                     ui.set_paused(new_paused);
+                    refresh_state(&ui, &uuid, &shown_wallpaper);
                 }
             }
         }
@@ -357,8 +399,8 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Separate from the 1-second state timer above: re-enumerating monitors spawns a
-    // `kscreen-doctor` subprocess (or is a no-op under GNOME), so this runs on its own,
+    // Separate from the 1-second state timer above: re-enumerating monitors can spawn
+    // a subprocess (see `MonitorPoller` for when), so this runs on its own,
     // coarser cadence rather than every tick. The GUI is a tray-resident singleton
     // (see `refresh_monitor_list`'s doc comment) so this is the only thing that ever
     // notices a hot-plugged monitor while it's already running.
@@ -377,7 +419,7 @@ fn main() -> anyhow::Result<()> {
                     if !ui.window().is_visible() {
                         return;
                     }
-                    refresh_monitor_list(&ui, list_monitors, is_gnome, &uuids, &primary_uuid, &current_uuid, &shown_wallpaper);
+                    refresh_monitor_list(&ui, &mut monitor_poller, is_gnome, &uuids, &primary_uuid, &current_uuid, &shown_wallpaper);
                 }
             },
         );
@@ -421,5 +463,20 @@ mod tests {
         let (list_monitors, is_gnome) = monitor_source(Some(DesktopEnvironment::Xfce));
         assert_eq!(list_monitors as *const () as usize, list_xfce_monitors as *const () as usize);
         assert!(!is_gnome);
+    }
+
+    #[test]
+    fn countdown_shows_the_time_left_until_the_next_change() {
+        assert_eq!(countdown_text(false, 10_000 + 3_725, 10_000), "Próximo cambio en 01:02:05");
+    }
+
+    #[test]
+    fn countdown_never_goes_negative() {
+        assert_eq!(countdown_text(false, 9_000, 10_000), "Próximo cambio en 00:00:00");
+    }
+
+    #[test]
+    fn a_paused_monitor_says_so_instead_of_counting_down() {
+        assert_eq!(countdown_text(true, 10_900, 10_000), "En pausa");
     }
 }

@@ -186,6 +186,14 @@ pub fn change_now_request_path() -> PathBuf {
     config_dir().join("change_now_request")
 }
 
+/// Where the GUI keeps reduced copies of wallpapers for its preview. Safe to delete.
+pub fn thumbnail_cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("wallpaper-changer")
+        .join("thumbnails")
+}
+
 pub fn gui_socket_path() -> PathBuf {
     config_dir().join("gui.sock")
 }
